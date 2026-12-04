@@ -70,8 +70,8 @@ DSH 的跨会话记忆（MVP 0.1.0）：项目级索引快照 + 零 LLM 的踩�
 ## 安装 / 卸载
 
 ```powershell
-# 从 GitHub 安装（换电脑用这个；把 <用户名> 换成你的 GitHub 账号）
-dsh plugin --profile desktop add github:<用户名>/dsh-memnote
+# 从 GitHub 安装（换电脑用这个）
+dsh plugin --profile desktop add github:Liz7707/dsh-memnote
 
 # 本地开发：link 当前目录
 dsh plugin --profile desktop add link:<插件目录>

@@ -5,6 +5,21 @@
   "description": "Cross-session memory for DeepSeek Harness: project-scoped index snapshot, zero-LLM lesson capture from tool failures, and failure-time tip push.",
   "type": "module",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Liz7707/dsh-memnote.git"
+  },
+  "homepage": "https://github.com/Liz7707/dsh-memnote",
+  "bugs": {
+    "url": "https://github.com/Liz7707/dsh-memnote/issues"
+  },
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "plugin",
+    "memory",
+    "agent"
+  ],
   "icon": "./icon.svg",
   "exports": {
     ".": "./index.js",
