@@ -1,0 +1,6 @@
+# dsh-memnote: one Host row that owns cross-session memory.
+# The row starts inert (no writes until a session runs) and stores its data under
+# $DSH_HOME/dsh-memnote. Override `config` from the profile patch layer.
+- insert:
+    - id: memnote
+      name: dsh-memnote
