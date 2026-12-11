@@ -26,11 +26,26 @@ function addRecord(store, patch) {
 test('store round-trips through disk', async () => {
   const { store, dir } = await freshStore()
   const record = addRecord(store, { title: 'pnpm 11 要补 allowBuilds', kind: 'fact' })
+  assert.equal('usedCount' in record, false)
+  assert.equal('lastUsedAt' in record, false)
   await store.save()
   const reloaded = new Store({ dir })
   await reloaded.load()
   assert.equal(reloaded.all().length, 1)
   assert.equal(reloaded.byId(record.id)?.title, 'pnpm 11 要补 allowBuilds')
+})
+
+test('legacy usage counters are stripped when an old store loads', async () => {
+  const { store, dir } = await freshStore()
+  const record = addRecord(store, { title: '旧记录' })
+  record.usedCount = 7
+  record.lastUsedAt = Date.now()
+  await store.save()
+  const reloaded = new Store({ dir })
+  await reloaded.load()
+  const loaded = reloaded.byId(record.id)
+  assert.equal('usedCount' in loaded, false)
+  assert.equal('lastUsedAt' in loaded, false)
 })
 
 test('renderIndex isolates projects and splits user scope', async () => {

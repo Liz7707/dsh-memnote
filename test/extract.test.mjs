@@ -5,6 +5,7 @@ import {
   extractSignals,
   fingerprintOf,
   isFailure,
+  isUserDecision,
   looksSecret,
   normalizeError,
   stripTip,
@@ -20,9 +21,20 @@ test('textOf joins only text blocks', () => {
 
 test('isFailure sees error flag, exit code, and sandbox denial', () => {
   assert.equal(isFailure({ isError: true, content: [] }), true)
-  assert.equal(isFailure({ content: [{ type: 'text', text: 'boom [exit code: 1]' }] }), true)
+  assert.equal(isFailure({ content: [{ type: 'text', text: 'boom\n[exit code: 1]' }] }), true)
   assert.equal(isFailure({ content: [{ type: 'text', text: '[sandbox: file access denied under mode]' }] }), true)
   assert.equal(isFailure({ content: [{ type: 'text', text: 'all good' }] }), false)
+})
+
+test('isFailure ignores an exit-code marker quoted inside successful output', () => {
+  const listing = 'title\nlesson  old [exit code: 1]\nstatus: confirmed'
+  assert.equal(isFailure({ content: [{ type: 'text', text: listing }] }), false)
+})
+
+test('user decisions are not lessons to capture', () => {
+  assert.equal(isUserDecision('Error: the user rejected tool "plugin_manager"'), true)
+  assert.equal(isUserDecision('tool call aborted'), true)
+  assert.equal(isUserDecision('npm ERR! missing script: buid'), false)
 })
 
 test('normalizeError strips paths, line numbers, and hex addresses', () => {

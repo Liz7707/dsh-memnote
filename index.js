@@ -1,12 +1,15 @@
 /**
  * dsh-memnote: cross-session memory for DeepSeek Harness.
  *
- * Three pieces, one row:
+ * Pieces, one row:
  *  - a per-agent index section frozen when the agent is created, so the prompt
  *    prefix stays byte-stable for the whole session (KV-cache friendly);
- *  - zero-LLM capture: tool failures become draft lessons, a later success of
- *    the same tool with different arguments records a resolution, and the
- *    second occurrence confirms it;
+ *  - deterministic capture: a tool failure becomes a draft lesson keyed by its
+ *    error *class*; a later success of the same tool stores the failed ->
+ *    succeeded command pair, and a class that recurs is confirmed;
+ *  - optional model postmortem: a recurring class with a known success sample
+ *    gets one auxiliary call producing a cause + fix, with usage written to
+ *    llm.jsonl so the running cost stays countable;
  *  - failure-time push: a confirmed lesson is appended to the failing tool
  *    result, so the model sees the fix in the same step.
  *
@@ -14,10 +17,13 @@
  */
 
 import { appendFile, mkdir, readFile, readdir, stat, unlink, writeFile } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
 import path from 'node:path'
 import Schema from '@deepseek-ai/schemastery'
+import { summarizeRecord } from './lib/ai.js'
 import { runGc } from './lib/control.js'
-import { digestArgs, extractSignals, fingerprintOf, isFailure, looksSecret, stripTip, textOf, titleFrom } from './lib/extract.js'
+import { aggregateLlm, appendLlmEvent, estimateCost, normalizePrice, readLlmEvents } from './lib/cost.js'
+import { classFingerprintOf, cleanTitle, commandSummaryOf, digestArgs, extractSignals, fingerprintOf, isFailure, isUserDecision, looksSecret, stripTip, textOf } from './lib/extract.js'
 import { shouldAutoRun } from './lib/gc.js'
 import { readAudit } from './lib/metrics.js'
 import { renderIndex, renderTip, shortId } from './lib/render.js'
@@ -27,7 +33,7 @@ import { makeTools } from './lib/tools.js'
 
 export const name = 'memnote'
 
-export const inject = ['tools', 'systemPrompt', 'webServer', 'connection']
+export const inject = ['tools', 'systemPrompt', 'webServer', 'connection', 'llm']
 
 export const Config = Schema.object({
   enabled: Schema.boolean().default(true).description('Master switch; when false nothing is injected, captured, or pushed.'),
@@ -41,7 +47,19 @@ export const Config = Schema.object({
   userCap: Schema.natural().min(10).max(500).default(100).description('Confirmed user-scope records before archiving.'),
   storeDir: Schema.string().default('').description('Override the data directory (default $DSH_HOME/dsh-memnote).'),
   gcPolicy: Schema.string().default('standard').description('Lifecycle tier: conservative, standard, or aggressive.'),
-  gcAuto: Schema.boolean().default(true).description('Run GC automatically once the design thresholds are met (weekly, >=5 sessions, pressure or size).'),
+  gcAuto: Schema.boolean().default(true).description('Run GC automatically once a threshold is met (weekly, or +40 records).'),
+  aiEnabled: Schema.boolean().default(true).description('Allow model-backed postmortems. Off = deterministic capture only.'),
+  aiAuto: Schema.boolean().default(true).description('Run a postmortem automatically when an error class recurs and a successful call is known.'),
+  aiProvider: Schema.string().default('').description('Optional provider override; defaults to the session route that captured the failure.'),
+  aiModel: Schema.string().default('').description('Optional model override; must be set together with aiProvider.'),
+  aiMinRecurrence: Schema.natural().min(1).max(10).default(2).description('Occurrences before a class is worth a paid postmortem.'),
+  aiMaxCallsPerDay: Schema.natural().min(0).max(500).default(30).description('Hard daily cap on auxiliary calls (0 disables).'),
+  aiMaxTokensPerDay: Schema.natural().min(0).max(5_000_000).default(200_000).description('Hard daily cap on input+output tokens.'),
+  aiMaxOutputTokens: Schema.natural().min(64).max(2000).default(400).description('Per-call output cap.'),
+  aiTimeoutMs: Schema.natural().min(1000).max(120_000).default(60_000).description('Per-call deadline.'),
+  aiPriceInputPerM: Schema.number().min(0).default(0.27).description('USD per 1M cache-miss input tokens.'),
+  aiPriceOutputPerM: Schema.number().min(0).default(1.1).description('USD per 1M output tokens.'),
+  aiPriceCacheReadPerM: Schema.number().min(0).default(0.07).description('USD per 1M cache-hit input tokens.'),
 })
 
 const HINT = [
@@ -74,6 +92,22 @@ function normalizeConfig(config) {
     storeDir: typeof raw.storeDir === 'string' && raw.storeDir.trim().length > 0 ? raw.storeDir.trim() : defaultStoreDir(),
     gcPolicy: ['conservative', 'standard', 'aggressive'].includes(raw.gcPolicy) ? raw.gcPolicy : 'standard',
     gcAuto: raw.gcAuto !== false,
+    ai: {
+      enabled: raw.aiEnabled !== false,
+      auto: raw.aiAuto !== false,
+      provider: typeof raw.aiProvider === 'string' ? raw.aiProvider.trim() : '',
+      model: typeof raw.aiModel === 'string' ? raw.aiModel.trim() : '',
+      minRecurrence: number(raw.aiMinRecurrence, 2, 1, 10),
+      maxCallsPerDay: number(raw.aiMaxCallsPerDay, 30, 0, 500),
+      maxTokensPerDay: number(raw.aiMaxTokensPerDay, 200_000, 0, 5_000_000),
+      maxOutputTokens: number(raw.aiMaxOutputTokens, 400, 64, 2000),
+      timeoutMs: number(raw.aiTimeoutMs, 60_000, 1000, 120_000),
+      price: normalizePrice({
+        inputPerM: Number(raw.aiPriceInputPerM),
+        outputPerM: Number(raw.aiPriceOutputPerM),
+        cacheReadPerM: Number(raw.aiPriceCacheReadPerM),
+      }),
+    },
   }
 }
 
@@ -118,6 +152,8 @@ export async function apply(ctx, config) {
     for (const key of ['autoCapture', 'pushOnFailure', 'promptHint']) {
       if (typeof overrides?.[key] === 'boolean') cfg[key] = overrides[key]
     }
+    if (typeof overrides?.aiEnabled === 'boolean') cfg.ai.enabled = overrides.aiEnabled
+    if (typeof overrides?.aiAuto === 'boolean') cfg.ai.auto = overrides.aiAuto
     for (const key of ['maxIndexChars', 'maxUserChars', 'projectCap', 'userCap']) {
       if (Number.isFinite(overrides?.[key])) cfg[key] = Math.trunc(overrides[key])
     }
@@ -138,6 +174,8 @@ export async function apply(ctx, config) {
       userCap: live.userCap,
       gcPolicy: live.gcPolicy,
       gcAuto: live.gcAuto,
+      aiEnabled: live.ai?.enabled,
+      aiAuto: live.ai?.auto,
     }
     await mkdir(cfg.storeDir, { recursive: true })
     await writeFile(settingsFile, `${JSON.stringify(payload, null, 2)}\n`, 'utf8')
@@ -184,6 +222,119 @@ export async function apply(ctx, config) {
     maxUserChars: cfg.maxUserChars,
   })
 
+  const aiQueue = []
+  let aiRunning = false
+  let disposed = false
+
+  const routeOf = (exec) => {
+    try {
+      const route = sessionOf(exec)?.requestHeader?.()?.config
+      if (typeof route?.provider === 'string' && route.provider.length > 0
+        && typeof route?.model === 'string' && route.model.length > 0) {
+        return { provider: route.provider, model: route.model }
+      }
+    } catch {
+      // Older hosts may not expose requestHeader; config-only routes still work.
+    }
+    return undefined
+  }
+
+  const applyAiResult = async (record, result, sessionId) => {
+    const usage = result.usage ?? {}
+    const costUsd = Number.isFinite(result.costUsd) ? result.costUsd : estimateCost(usage, cfg.ai.price).totalUsd
+    await appendLlmEvent(cfg.storeDir, {
+      ok: result.ok === true,
+      ...(result.ok === true ? {} : { error: result.error }),
+      recordId: record.id,
+      provider: result.provider,
+      model: result.model,
+      purpose: 'memnote-summary',
+      ms: result.ms,
+      promptChars: result.promptChars,
+      usage,
+      costUsd,
+      sessionId,
+    })
+    if (result.ok !== true) {
+      audit({ event: 'ai-fail', id: record.id, error: result.error })
+      return { ok: false, id: record.id, error: result.error, costUsd }
+    }
+    const current = store.byId(record.id)
+    if (current === undefined) return { ok: false, id: record.id, error: 'gone', costUsd }
+    current.title = String(result.cause).slice(0, 80)
+    current.oneLiner = String(result.fix).slice(0, 100)
+    current.resolution = String(result.fix).slice(0, 300)
+    current.resolutionSource = 'ai'
+    current.confidence = Math.max(current.confidence ?? 0.6, 0.8)
+    current.body = [
+      `症状：${String(current.evidence?.quote ?? '').replace(/\s+/g, ' ').slice(0, 160)}`,
+      `根因：${result.cause}`,
+      `解法：${result.fix}`,
+    ].join('\n').slice(0, cfg.maxBodyChars)
+    current.ai = {
+      model: result.model,
+      provider: result.provider,
+      at: Date.now(),
+      tokens: (usage.inputTokens ?? 0) + (usage.outputTokens ?? 0),
+      costUsd,
+      confidence: result.confidence,
+    }
+    current.updatedAt = Date.now()
+    if (current.recurrence >= cfg.ai.minRecurrence && result.confidence >= 0.5) {
+      current.status = 'confirmed'
+      current.confidence = Math.max(current.confidence, 0.8)
+    }
+    await persist()
+    audit({ event: 'ai-summary', id: current.id, tokens: current.ai.tokens, costUsd, confidence: result.confidence })
+    return { ok: true, id: current.id, cause: result.cause, fix: result.fix, confidence: result.confidence, costUsd }
+  }
+
+  const runAnalysis = async (record, route, sessionId, { force = false } = {}) => {
+    if (!cfg.ai.enabled) return { ok: false, id: record.id, error: 'disabled' }
+    if (disposed) return { ok: false, id: record.id, error: 'disposed' }
+    const effective = route ?? record.route
+      ?? (cfg.ai.provider.length > 0 ? { provider: cfg.ai.provider, model: cfg.ai.model } : undefined)
+    if (effective === undefined) {
+      audit({ event: 'ai-skip', id: record.id, reason: 'no-route' })
+      return { ok: false, id: record.id, error: 'no-route' }
+    }
+    if (!force) {
+      const totals = aggregateLlm(await readLlmEvents(cfg.storeDir), { price: cfg.ai.price })
+      if (totals.today.calls >= cfg.ai.maxCallsPerDay || totals.today.tokens >= cfg.ai.maxTokensPerDay) {
+        audit({ event: 'ai-skip', id: record.id, reason: 'daily-cap', calls: totals.today.calls, tokens: totals.today.tokens })
+        return { ok: false, id: record.id, error: 'daily-cap' }
+      }
+    }
+    const result = await summarizeRecord({ ctx, record, config: { ai: cfg.ai }, sessionId })
+    return applyAiResult(record, result, sessionId)
+  }
+
+  const drainAi = async () => {
+    if (aiRunning || disposed) return
+    aiRunning = true
+    try {
+      while (aiQueue.length > 0 && !disposed) {
+        const job = aiQueue.shift()
+        const record = store.byId(job.id)
+        if (record === undefined || record.status === 'deprecated') continue
+        await runAnalysis(record, job.route, job.sessionId)
+      }
+    } finally {
+      aiRunning = false
+    }
+  }
+
+  const enqueueAi = (record, route, sessionId) => {
+    if (!cfg.ai.enabled || !cfg.ai.auto || disposed) return
+    if (record.resolutionSource === 'ai') return
+    if (cfg.ai.provider.length === 0 && route === undefined && record.route === undefined) return
+    if (aiQueue.some((job) => job.id === record.id)) return
+    aiQueue.push({ id: record.id, route, sessionId })
+    void drainAi()
+  }
+
+  const analyzeRecord = async (record, exec) => runAnalysis(record, routeOf(exec) ?? record.route, sessionOf(exec)?.id, { force: true })
+
   const toolConfig = {
     get maxBodyChars() { return cfg.maxBodyChars },
     projectKeyFor,
@@ -193,6 +344,11 @@ export async function apply(ctx, config) {
     auditFile,
     reportPath: path.join(cfg.storeDir, 'report.html'),
     get budgetChars() { return cfg.maxIndexChars + cfg.maxUserChars },
+    aiEnabled: cfg.ai.enabled,
+    get price() { return cfg.ai.price },
+    llmEvents: () => readLlmEvents(cfg.storeDir),
+    llmSummary: async () => aggregateLlm(await readLlmEvents(cfg.storeDir), { price: cfg.ai.price }),
+    analyze: analyzeRecord,
   }
 
   for (const definition of makeTools({ store, config: toolConfig })) ctx.tools.register(definition)
@@ -252,12 +408,15 @@ export async function apply(ctx, config) {
         const latestChars = events.reduce((value, event) => (
           event?.event === 'inject' && Number.isFinite(event.chars) ? Number(event.chars) : value
         ), 0)
+        const lastGc = store.state.meta?.lastGc ?? 0
+        const recordsSinceGc = store.all().filter((record) => (record.updatedAt ?? 0) > lastGc).length
         const decision = shouldAutoRun({
           records: store.all(),
           events,
-          lastGc: store.state.meta?.lastGc ?? 0,
+          lastGc,
           budgetChars: cfg.maxIndexChars + cfg.maxUserChars,
           latestChars,
+          recordsSinceGc,
         })
         if (!decision.due) return
         const report = await runGc({
@@ -307,7 +466,9 @@ export async function apply(ctx, config) {
       const agent = payload?.agent
       if (agent === undefined || agent?.ctx === undefined) return
       const rendered = indexFor(payload)
-      store.state.meta = { ...(store.state.meta ?? {}), lastProjectKey: projectKeyFor(payload) }
+      const projectKey = projectKeyFor(payload)
+      const projectKeyChanged = store.state.meta?.lastProjectKey !== projectKey
+      if (projectKeyChanged) store.state.meta = { ...(store.state.meta ?? {}), lastProjectKey: projectKey }
       agent.ctx.systemPrompt.section({
         name: 'dshmem:index',
         order: 4000,
@@ -316,8 +477,8 @@ export async function apply(ctx, config) {
       })
       const snapshot = await writeSnapshot(sessionOf(payload)?.id, agent.id, rendered.text)
       if (rendered.ids.length > 0) {
-        for (const id of rendered.ids) store.touch(id)
-        void persist()
+        // Injection is an audit event, not a record mutation: the record model has
+        // no "used" counter and nothing is written to records.json here.
         audit({
           event: 'inject',
           sessionId: sessionOf(payload)?.id,
@@ -326,6 +487,7 @@ export async function apply(ctx, config) {
           snapshot,
         })
       }
+      if (projectKeyChanged) void persist()
     } catch (error) {
       logger?.warn?.(`dsh-memnote: index injection failed: ${error instanceof Error ? error.message : String(error)}`)
     }
@@ -344,53 +506,68 @@ export async function apply(ctx, config) {
     return bucket
   }
 
+  const observedResolution = (record) => {
+    const failed = record.failedCall
+    const success = record.successCall
+    if (typeof failed !== 'string' || typeof success !== 'string' || failed === success) return undefined
+    const short = (value) => (value.length > 120 ? `${value.slice(0, 119)}…` : value)
+    return `失败：${short(failed)} → 成功：${short(success)}`
+  }
+
   const rememberFailure = (exec, result, text) => {
     const clean = stripTip(text)
     if (clean.trim().length === 0) return
+    // An approval denial or a user-cancelled call is a decision, not a pitfall.
+    if (isUserDecision(clean)) return
     const sessionId = sessionOf(exec)?.id ?? 'unknown'
     const bucket = bucketOf(failures, sessionId)
     const signals = extractSignals(clean)
-    const fingerprint = fingerprintOf(exec.name, signals, clean)
+    const classKey = classFingerprintOf(exec.name, clean)
     bucket.set(exec.name, {
-      fingerprint,
-      signals,
+      classKey,
       text: clean,
       argsDigest: digestArgs(exec.arguments),
       at: Date.now(),
     })
     if (!cfg.autoCapture) return
 
-    const existing = store.byFingerprint(fingerprint)
+    const existing = store.byFingerprint(classKey)
     if (existing !== undefined) {
+      if (existing.status === 'deprecated') return
       existing.recurrence = (existing.recurrence ?? 1) + 1
       existing.updatedAt = Date.now()
-      if (existing.status === 'draft' && existing.recurrence >= 2 && typeof existing.resolution === 'string') {
-        existing.status = 'confirmed'
-        existing.confidence = 0.75
-      }
+      if (existing.failedCall === undefined) existing.failedCall = commandSummaryOf(exec.arguments)
+      if (existing.route === undefined) existing.route = routeOf(exec)
       store.enforceCaps()
       void persist()
+      audit({ event: 'capture-failure', id: existing.id, tool: exec.name, fingerprint: classKey })
       return
     }
 
-    const title = titleFrom(clean)
-    if (title.length < 6 || looksSecret(clean)) return
+    if (clean.length < 6 || looksSecret(clean)) return
     const record = store.add({
       kind: 'lesson',
       scope: 'project',
       projectKey: projectKeyFor(exec),
-      title,
+      title: cleanTitle(exec.name, clean),
       oneLiner: `${exec.name} 失败`,
-      body: `症状：${clean.replace(/\s+/g, ' ').trim().slice(0, cfg.maxBodyChars - 40)}\n解法：（待补：下一次成功或人工确认）`,
+      body: `症状：${clean.replace(/\s+/g, ' ').trim().slice(0, cfg.maxBodyChars - 40)}\n解法：（待补：成功调用或 AI 复盘）`,
       signals,
-      fingerprint,
+      fingerprint: classKey,
+      failedCall: commandSummaryOf(exec.arguments),
+      route: routeOf(exec),
       status: 'draft',
       confidence: 0.55,
-      evidence: { sessionId, tool: exec.name, quote: clean.slice(0, 200) },
+      evidence: {
+        sessionId,
+        tool: exec.name,
+        quote: clean.slice(0, 200),
+        exactFingerprint: fingerprintOf(exec.name, signals, clean),
+      },
     })
     store.enforceCaps()
     void persist()
-    audit({ event: 'capture-failure', id: record.id, tool: exec.name, fingerprint })
+    audit({ event: 'capture-failure', id: record.id, tool: exec.name, fingerprint: classKey })
   }
 
   const recordSuccess = (exec) => {
@@ -403,21 +580,32 @@ export async function apply(ctx, config) {
     if (previous.argsDigest === digestArgs(exec.arguments)) return
     bucket.delete(exec.name)
 
-    const existing = store.byFingerprint(previous.fingerprint)
-    if (existing === undefined) return
-    const resolution = '改用不同输入后成功（同一工具，参数已变化）'
-    existing.resolution = resolution
-    existing.verify = '同一工具换参数后成功'
-    existing.body = `症状：${previous.text.replace(/\s+/g, ' ').trim().slice(0, Math.max(80, cfg.maxBodyChars - 60))}\n解法：${resolution}`
-    existing.recurrence = (existing.recurrence ?? 1) + 1
+    const existing = store.byFingerprint(previous.classKey)
+    if (existing === undefined || existing.status === 'deprecated') return
+    const successCall = commandSummaryOf(exec.arguments)
+    if (successCall !== undefined) existing.successCall = successCall
+    if (existing.resolutionSource !== 'ai') {
+      const observed = observedResolution(existing)
+      if (observed !== undefined) {
+        existing.resolution = observed
+        existing.resolutionSource = 'observed'
+        existing.oneLiner = observed.slice(0, 100)
+        existing.body = `症状：${previous.text.replace(/\s+/g, ' ').trim().slice(0, Math.max(80, cfg.maxBodyChars - 60))}\n解法：${observed}`
+      }
+    }
     existing.updatedAt = Date.now()
-    if (existing.status === 'draft' && existing.recurrence >= 2) {
+    if (existing.status === 'draft'
+      && existing.recurrence >= cfg.ai.minRecurrence
+      && typeof existing.resolution === 'string') {
       existing.status = 'confirmed'
-      existing.confidence = 0.75
+      existing.confidence = Math.max(existing.confidence ?? 0.6, 0.75)
     }
     store.enforceCaps()
     void persist()
-    audit({ event: 'capture-success', id: existing.id, tool: exec.name })
+    audit({ event: 'capture-success', id: existing.id, tool: exec.name, fingerprint: existing.fingerprint })
+    if (existing.resolutionSource !== 'ai' && existing.recurrence >= cfg.ai.minRecurrence) {
+      enqueueAi(existing, existing.route ?? routeOf(exec), sessionId)
+    }
   }
 
   ctx.on('tools/result', (exec, result) => {
@@ -443,16 +631,13 @@ export async function apply(ctx, config) {
       const text = stripTip(textOf(result))
       if (!isFailure(result, text)) return decision
       if ('value' in decision) return decision
-      const signals = extractSignals(text)
-      const fingerprint = fingerprintOf(exec.name, signals, text)
+      const fingerprint = classFingerprintOf(exec.name, text)
       const sessionId = sessionOf(exec)?.id ?? 'unknown'
       const already = bucketOf(pushed, sessionId)
       if (already.has(fingerprint)) return decision
       const record = store.all().find((item) => item.fingerprint === fingerprint && item.status === 'confirmed')
       if (record === undefined) return decision
       already.set(fingerprint, Date.now())
-      store.touch(record.id)
-      void persist()
       audit({ event: 'push', id: record.id, tool: exec.name, sessionId })
       const base = Array.isArray(decision.content) ? decision.content : (Array.isArray(result?.content) ? result.content : [])
       return { ...decision, content: [...base, { type: 'text', text: renderTip(record) }] }
@@ -489,9 +674,13 @@ export async function apply(ctx, config) {
       const session = typeof first?.type === 'string' ? (second ?? event?.session) : (first?.id !== undefined ? first : event?.session)
       if (event?.type !== 'user/message') return
       const text = userText(event.data).trim()
+      // Agent-to-agent traffic also arrives as a user-role message; it is not a
+      // user instruction and must never become a "decision".
+      if (/^Agent\s+\S+\s+sent a message[:：]/i.test(text)) return
+      if (/^\[?(?:assistant|agent)\]/i.test(text)) return
       if (text.length < 8 || text.length > 400) return
       if (!DECISION_PATTERN.test(text) || looksSecret(text)) return
-      const key = `${session?.id ?? ''}:${text.slice(0, 80)}`
+      const key = createHash('sha1').update(text).digest('hex').slice(0, 16)
       if (seenDecisions.has(key)) return
       seenDecisions.add(key)
       if (seenDecisions.size > 500) seenDecisions.clear()
@@ -515,6 +704,7 @@ export async function apply(ctx, config) {
   })
 
   ctx.effect(() => () => {
+    disposed = true
     void persist()
   }, 'dshmem.flush')
 

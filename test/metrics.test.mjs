@@ -12,7 +12,6 @@ function record(overrides) {
     status: 'confirmed',
     title: 'pnpm 11 要补 allowBuilds',
     oneLiner: '',
-    usedCount: 1,
     recurrence: 1,
     updatedAt: T0,
     ...overrides,
@@ -81,6 +80,35 @@ test('timeline buckets events by day and skips older ones', () => {
     now: T0 + 2 * day,
   })
   assert.equal(metrics.timeline.length, 2)
+})
+
+test('panel activity merges audit and AI ledger over 14 local days', () => {
+  const now = Date.parse('2026-12-10T12:00:00+08:00')
+  const yesterday = now - 86_400_000
+  const metrics = computeMetrics({
+    records: [],
+    events: [
+      { at: now, event: 'inject', sessionId: 's1', ids: [], chars: 100 },
+      { at: now, event: 'capture-failure', tool: 'pwsh', id: 'r', fingerprint: 'f' },
+      { at: yesterday, event: 'inject', sessionId: 's2', ids: [], chars: 100 },
+    ],
+    llmEvents: [
+      { at: now, ok: true, model: 'm', usage: { inputTokens: 100, outputTokens: 20 }, costUsd: 0.01 },
+      { at: yesterday, ok: true, model: 'm', usage: { inputTokens: 50, outputTokens: 10 }, costUsd: 0.02 },
+    ],
+    now,
+    price: { inputPerM: 0, outputPerM: 0, cacheReadPerM: 0 },
+  })
+  assert.equal(metrics.activity.daily.length, 14)
+  assert.equal(metrics.activity.today.injects, 1)
+  assert.equal(metrics.activity.today.captures, 1)
+  assert.equal(metrics.activity.yesterday.injects, 1)
+  assert.equal(metrics.llm.today.calls, 1)
+  assert.equal(metrics.llm.yesterday.calls, 1)
+  assert.equal(metrics.llm.daily.length, 14)
+  assert.ok(Math.abs(metrics.llm.delta.costPct - ((0.01 - 0.02) / 0.02)) < 1e-9)
+  assert.equal(metrics.llm.recent.length, 2)
+  assert.equal(metrics.llm.recent[0].at, now)
 })
 
 test('report renders escaping and the four sections', () => {

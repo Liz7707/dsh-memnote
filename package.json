@@ -1,10 +1,13 @@
 {
   "name": "dsh-memnote",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
-  "description": "Cross-session memory for DeepSeek Harness: project-scoped index snapshot, zero-LLM lesson capture from tool failures, and failure-time tip push.",
+  "description": "Cross-session memory for DeepSeek Harness: project-scoped index, deterministic failure capture, model-backed postmortems with a cost ledger, and failure-time tips.",
   "type": "module",
   "license": "MIT",
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
   "repository": {
     "type": "git",
     "url": "git+https://github.com/Liz7707/dsh-memnote.git"

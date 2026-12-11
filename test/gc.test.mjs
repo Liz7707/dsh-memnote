@@ -84,7 +84,7 @@ test('merge plan keeps the higher-scoring record and deprecates the other', asyn
 
 test('a stale low-confidence confirmed record is archived, never deleted', async () => {
   const { store } = await freshStore([
-    rec({ title: 'old fact', confidence: 0.1, updatedAt: NOW - 200 * DAY, lastUsedAt: NOW - 200 * DAY }),
+    rec({ title: 'old fact', confidence: 0.1, updatedAt: NOW - 200 * DAY }),
   ])
   const plan = planGc({ records: store.all(), now: NOW })
   assert.equal(plan.counts.archive, 1)

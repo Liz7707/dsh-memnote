@@ -25,6 +25,16 @@ async function setup({ allowed = true } = {}) {
     projectCap: 300,
     userCap: 100,
     storeDir: dir,
+    ai: {
+      enabled: false,
+      auto: true,
+      provider: '',
+      model: '',
+      minRecurrence: 2,
+      maxCallsPerDay: 30,
+      maxTokensPerDay: 200_000,
+      price: { inputPerM: 0.27, outputPerM: 1.1, cacheReadPerM: 0.07 },
+    },
   }
   const handler = createPanelHandler({
     store,
@@ -89,6 +99,21 @@ test('state returns records, config and index', async () => {
   assert.equal(data.stats.draft, 1)
   assert.equal(data.config.autoCapture, true)
   assert.ok(typeof data.index.chars === 'number')
+  assert.equal(data.metrics.activity.daily.length, 14)
+  assert.equal(data.metrics.llm.daily.length, 14)
+  assert.ok(Array.isArray(data.llmRecent))
+  assert.equal(data.kindCounts.fact, 1)
+  assert.equal(data.config.aiEnabled, false)
+})
+
+test('the panel can turn AI postmortems on without a restart', async () => {
+  const { handler } = await setup()
+  const response = res()
+  await handler(req('POST', '/memory-panel/action', JSON.stringify({ type: 'setConfig', patch: { aiEnabled: true, aiMinRecurrence: 3 } })), response)
+  assert.equal(response.statusCode, 200)
+  const data = response.json().data
+  assert.equal(data.state.config.aiEnabled, true)
+  assert.equal(data.state.config.aiMinRecurrence, 3)
 })
 
 test('confirm action updates the record and returns fresh state', async () => {
